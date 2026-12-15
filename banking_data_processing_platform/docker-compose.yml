@@ -1,3 +1,42 @@
+# Секция с префиксом x- не создаёт контейнер и не является сервисом.
+# &airflow-common - YAML anchor (якорь).
+# Он позволяет сохранить блок настроек под именем airflow-common и использовать его в других местах файла.
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@airflow-db/${AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+
+    # Fernet Key — ключ шифрования чувствительных данных, которые Airflow хранит в своей метабазе.
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+
+    # секретный ключ, используемый API Server Airflow для защиты сессий и связанных механизмов безопасности.
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+
+    # максимальное количество одновременно выполняемых задач Airflow для всего экземпляра.
+    AIRFLOW__CORE__PARALLELISM: "2"
+
+    # Включает HTTP endpoint проверки состояния Scheduler.
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/config:/opt/airflow/config
+    - ./airflow/plugins:/opt/airflow/plugins
+    - /mnt/d/banking_data_processing_platform/Banking-Data-Processing-Platform/banking_data_processing_platform/src:/opt/airflow/src
+
+  # - AIRFLOW_UID — ID пользователя Linux.
+  # :-50000 — если переменная не задана, использовать значение 50000.
+  # :0 — ID группы root.
+  user: "${AIRFLOW_UID:-50000}:0"
+
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
 services:
 
   kafka:
@@ -114,6 +153,28 @@ services:
       # Web UI (консоль) — сюда заходим браузером
       - "127.0.0.1:9090:9090"
 
+  spark-streaming:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: banking-data-processing-platform-SPARK-STREAMING
+    mem_limit: 2g
+    mem_reservation: 1g
+    user: "${AIRFLOW_UID:-50000}:0"
+    depends_on:
+      - kafka
+      - minio
+    environment:
+      # Память JVM драйвера Spark (держим с запасом ниже mem_limit контейнера)
+      SPARK_DRIVER_MEMORY: 3g
+      PYSPARK_PYTHON: python3
+    volumes:
+      - /mnt/d/banking_data_processing_platform/Banking-Data-Processing-Platform/banking_data_processing_platform/src:/banking_data_processing_platform/src
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["python", "/banking_data_processing_platform/src/pipelines/raw/pipeline_from_oltp_postgre_to_minio.py"]
+    restart: unless-stopped
+
   clickhouse:
     image: "clickhouse/clickhouse-server:26.10"
     container_name: banking-data-processing-platform-CLICKHOUSE
@@ -128,5 +189,84 @@ services:
       - "127.0.0.1:8123:8123"
       - "127.0.0.1:9001:9000"
 
+  airflow-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    healthcheck:
+
+      # CMD-SHELL — выполнить команду через оболочку контейнера.
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER} -d ${AIRFLOW_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    # если контейнер неожиданно завершился — Docker попытается его перезапустить;
+    # если Docker Engine перезапустился — контейнер снова запустится;
+    # если ты вручную остановил контейнер — Docker не будет автоматически запускать его снова, пока ты сам не запустишь его.
+    restart: unless-stopped
+
+  # первоначальная подготовка базы Airflow и создание администратора
+  airflow-init:
+    <<: *airflow-common
+    
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      
+      # Учетные данные админа (подхватятся штатным entrypoint)
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USERNAME}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+      _AIRFLOW_WWW_USER_FIRSTNAME: Admin
+      _AIRFLOW_WWW_USER_LASTNAME: User
+      _AIRFLOW_WWW_USER_ROLE: Admin
+      _AIRFLOW_WWW_USER_EMAIL: ${AIRFLOW_ADMIN_EMAIL}
+    
+    depends_on:
+      airflow-db:
+        # service_healthy — это условие (статус) в Docker Compose, которое означает,
+        # что контейнер успешно прошёл заданную для него проверку работоспособности (healthcheck)
+        # и полностью готов к работе.
+        condition: service_healthy
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 volumes:
   clickhouse_data:
+  airflow_db_data:

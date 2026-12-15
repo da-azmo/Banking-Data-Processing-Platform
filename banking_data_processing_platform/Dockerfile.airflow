@@ -1,0 +1,24 @@
+FROM apache/airflow:3.4.0
+
+USER root
+
+# apt-get install -y - устанавливает пакеты без запроса подтверждения
+# rm -rf /var/lib/apt/lists/* - чистит кэш apt, чтобы образ не раздувался. Делается в том же RUN, чтобы не создавать лишний слой.
+# autoremove — удалить «осиротевшие» зависимости
+# -y — отвечать «да» на все вопросы без интерактива
+# -qq — «quiet, quiet»: почти полностью подавить вывод. Оставляет только ошибки. Нужно, чтобы лог сборки не засорялся.
+# --purge — удалять не только пакеты, но и их конфигурационные файлы (в /etc)
+# apt-get clean - очищает локальный кэш скачанных .deb-пакетов
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        default-jre-headless \
+    && apt-get autoremove -yqq --purge \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+
+ENV JAVA_HOME=/usr/lib/jvm/default-java
+
+RUN pip install --no-cache-dir pyspark dbt-postgres
